@@ -1,5 +1,7 @@
 # CueSeam
 
+**0.650.0** · Use `--insert-ms 800` to place an 800 ms title on the edited timeline. Each pair in insert_slots.starts_ms is an inclusive range of start times in milliseconds. Touching a caption boundary is allowed. Empty ranges mean no slot fits. Audio and scene cuts are not checked.
+
 **Review subtitle edits before you export a multi-cut video.** Keep selected pieces of one source in order. See which captions were removed, shortened or repeated across a jump. Write an SRT on the new timeline without touching the video.
 
 ## Two cuts, one sentence

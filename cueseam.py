@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from contextlib import ExitStack
 
-__version__ = "0.500.0"
+__version__ = "0.650.0"
 
 
 @dataclass(frozen=True)
@@ -1072,6 +1072,19 @@ def evaluate_limits(limits, measurements, baseline):
     return results
 
 
+def insert_slots(parts, duration, length):
+    """All legal integer start times, compressed to inclusive intervals."""
+    if length <= 0:
+        raise ValueError("Insert duration must be positive")
+    slots = []
+    count = 0
+    for a, b in output_gaps(parts, duration):
+        if b - a >= length:
+            slots.append([a, b - length])
+            count += b - length - a + 1
+    return dict(duration_ms=length, starts_ms=slots, choices=count)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="cueseam", description=__doc__, allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -1160,6 +1173,7 @@ def main(argv=None):
     parser.add_argument("--profile-help", nargs=0, action=ProfileHelp,
                         help="List supported JSON profile settings and exit")
     parser.add_argument("--profile", type=Path, help="Read a schema 1 JSON profile")
+    parser.add_argument("--insert-ms", type=nonnegative, help="Find caption-free start ranges for a positive duration")
     args = parser.parse_args(argv)
     apply_profile(parser, args)
     limits = parse_limits(parser, args)
@@ -1270,6 +1284,8 @@ def main(argv=None):
                 status = 1
         if args.summary:
             review = summarize(review, status)
+        if args.insert_ms is not None:
+            review["insert_slots"] = insert_slots(parts, review["duration_ms"], args.insert_ms)
         if args.metric:
             review["metrics"] = measurements
         if checks:
