@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from contextlib import ExitStack
 
-__version__ = "0.650.0"
+__version__ = "0.651.0"
 
 
 @dataclass(frozen=True)
@@ -1072,16 +1072,31 @@ def evaluate_limits(limits, measurements, baseline):
     return results
 
 
-def insert_slots(parts, duration, length):
+def insert_slots(parts, duration, length, *, padding=0, cuts=()):
     """All legal integer start times, compressed to inclusive intervals."""
     if length <= 0:
         raise ValueError("Insert duration must be positive")
     slots = []
     count = 0
+    if padding < 0:
+        raise ValueError("Padding must be nonnegative")
+    boundaries = iter(sorted(set(cuts)))
+    cut = next(boundaries, duration)
     for a, b in output_gaps(parts, duration):
-        if b - a >= length:
-            slots.append([a, b - length])
-            count += b - length - a + 1
+        if a >= duration:
+            break
+        b = min(b, duration)
+        while cut <= a:
+            cut = next(boundaries, duration)
+        while a < b:
+            stop = min(b, cut)
+            first, last = a + padding, stop - length - padding
+            if first <= last:
+                slots.append([first, last])
+                count += last - first + 1
+            a = stop
+            if cut == stop:
+                cut = next(boundaries, duration)
     return dict(duration_ms=length, starts_ms=slots, choices=count)
 
 
@@ -1174,7 +1189,11 @@ def main(argv=None):
                         help="List supported JSON profile settings and exit")
     parser.add_argument("--profile", type=Path, help="Read a schema 1 JSON profile")
     parser.add_argument("--insert-ms", type=nonnegative, help="Find caption-free start ranges for a positive duration")
+    parser.add_argument("--insert-pad-ms", type=nonnegative, help="Clearance on each side of the insert")
+    parser.add_argument("--stay-in-shot", action="store_true", help="Keep inserts within one retained range")
     args = parser.parse_args(argv)
+    if (args.insert_pad_ms is not None or args.stay_in_shot) and args.insert_ms is None:
+        parser.error("Insert options require --insert-ms")
     apply_profile(parser, args)
     limits = parse_limits(parser, args)
     baseline = load_baseline(parser, args, limits)
@@ -1285,7 +1304,9 @@ def main(argv=None):
         if args.summary:
             review = summarize(review, status)
         if args.insert_ms is not None:
-            review["insert_slots"] = insert_slots(parts, review["duration_ms"], args.insert_ms)
+            cuts = [item["output_ms"] for item in seams([], keep)] if args.stay_in_shot else []
+            review["insert_slots"] = insert_slots(parts, review["duration_ms"], args.insert_ms,
+                                                  padding=args.insert_pad_ms or 0, cuts=cuts)
         if args.metric:
             review["metrics"] = measurements
         if checks:
