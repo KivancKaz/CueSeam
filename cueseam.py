@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from contextlib import ExitStack
 
-__version__ = "0.651.0"
+__version__ = "0.652.0"
 
 
 @dataclass(frozen=True)
@@ -1072,7 +1072,568 @@ def evaluate_limits(limits, measurements, baseline):
     return results
 
 
-def insert_slots(parts, duration, length, *, padding=0, cuts=()):
+def snap_source(keep, source, policy, limit=None):
+    """Choose a retained integer millisecond. Exact ties prefer the past."""
+    candidates = []
+    for lo, end in intervals(keep):
+        if lo <= source < end:
+            return source
+        if source >= end and policy in ("before", "nearest"):
+            candidates.append(end-1)
+        if source < lo and policy in ("after", "nearest"):
+            candidates.append(lo)
+            break
+    if not candidates:
+        raise ValueError("No retained source point in requested direction")
+    target = min(candidates, key=lambda t: (abs(t-source), t))
+    if limit is not None and abs(target-source) > limit:
+        raise ValueError("Retained source point exceeds snap tolerance")
+    return target
+
+
+def packed_entries(plan, offset, limit, *, duration_ms=None):
+    """Expand only the requested page, including exact frame indices."""
+    if offset < 0 or not 1 <= limit <= 1000:
+        raise ValueError("Use a nonnegative offset and a page size of 1–1000")
+    field = "start_frame" if "stride_frames" in plan else "start_ms"
+    stride = plan.get("stride_frames", plan.get("stride_ms"))
+    if duration_ms is not None:
+        if duration_ms <= 0:
+            raise ValueError("Title duration must be positive")
+        duration = duration_ms
+        if field == "start_frame":
+            rate = frame_rate(plan["fps"])
+            duration = -(-duration_ms*rate.numerator//(1000*rate.denominator))
+    skipped = 0
+    entries = []
+    for run in plan["runs"]:
+        end = skipped + run["count"]
+        for i in range(max(skipped,offset), min(end,offset+limit)):
+            entries.append({"number":i+1, field:run[field]+(i-skipped)*stride})
+            if duration_ms is not None:
+                entries[-1][field.replace("start","end_exclusive")] = entries[-1][field]+duration
+        skipped = end
+        if skipped >= offset+limit:
+            break
+    return dict(entries=entries,offset=offset,
+                next_offset=offset+limit if offset+limit < plan["count"] else None)
+
+
+def title_break(line, width):
+    """Replace a run of ordinary spaces without breaking a word or nonbreaking space."""
+    cuts = ((m.start(),m.end()) for m in re.finditer(r" +",line)
+            if 0 < m.start() <= width and 0 < len(line)-m.end() <= width
+            and not line[m.start()-1].isspace() and not line[m.end()].isspace())
+    cut = min(cuts,key=lambda p:(abs(p[0]+p[1]-len(line)),p[1]-p[0],p[0]),default=None)
+    if cut is None:
+        return None
+    start,end = cut
+    result = dict(offset=start,widths=[start,len(line)-end])
+    if end-start > 1:
+        result["replace_length"] = end-start
+    return result
+
+
+def title_wrap(line, width, max_lines):
+    """Greedy longest fitting whole-word spans; minimizes the number of lines."""
+    cuts = [(m.start(),m.end()) for m in re.finditer(r" +",line)
+            if 0<m.start() and m.end()<len(line)
+            and not line[m.start()-1].isspace() and not line[m.end()].isspace()]
+    start,index = 0,0
+    breaks,widths = [],[]
+    while len(line)-start > width:
+        chosen = None
+        while index<len(cuts) and cuts[index][0]-start<=width:
+            if cuts[index][0]>start:
+                chosen=cuts[index]
+            index+=1
+        if chosen is None or (max_lines is not None and len(breaks)+1>=max_lines):
+            return None
+        left,right=chosen
+        widths.append(left-start)
+        breaks.append(dict(offset=left,replace_length=right-left))
+        start=right
+    return dict(breaks=breaks,widths=widths+[len(line)-start])
+
+
+def line_reading(text, cps):
+    """Cumulative nominal reading time, rounding only cumulative offsets."""
+    total = 0
+    rows = []
+    for number,line in enumerate(text.splitlines(),1):
+        total += len(line)
+        rows.append(dict(line=number,characters=len(line),through_ms=(total*1000+cps-1)//cps))
+    return rows
+
+
+def readable_words(text, duration, cps, wpm=None):
+    """Count whole whitespace-delimited words inside the nominal budget."""
+    budget = title_budget(duration,cps)
+    used = fit = total = 0
+    for line in text.splitlines():
+        for word in re.finditer(r"\S+",line):
+            total += 1
+            fit += used+word.end() <= budget
+        used += len(line)
+    result = dict(total=total,complete=fit,remaining=total-fit,
+                  words_per_minute=total*60000/duration if duration else None)
+    if wpm is not None:
+        minimum = (total*60000+wpm-1)//wpm
+        result.update(minimum_ms=minimum,fits=minimum<=duration)
+    return result
+
+
+def reading_cutoff(lines, duration, cps):
+    """First character past the reading budget, using one-based positions."""
+    remaining = title_budget(duration,cps)
+    for row in lines:
+        if row["characters"] > remaining:
+            return dict(line=row["line"],column=remaining+1)
+        remaining -= row["characters"]
+    return None
+
+
+def wrap_existing_lines(text, width, max_lines):
+    """Repair wide lines without removing existing line breaks or exposing title text."""
+    widths,breaks=[],[]
+    offset=0
+    for raw in text.splitlines(keepends=True):
+        line=raw.splitlines()[0] if raw.splitlines() else ""
+        if len(line)<=width:
+            widths.append(len(line))
+        else:
+            cut=title_break(line,width)
+            if cut is not None:
+                wrap=dict(breaks=[dict(offset=cut["offset"],replace_length=cut.get("replace_length",1))],widths=cut["widths"])
+            else:
+                remaining=None if max_lines is None else max_lines-len(widths)
+                wrap=title_wrap(line,width,remaining)
+            if wrap is None:
+                return None
+            widths.extend(wrap["widths"])
+            breaks.extend(dict(offset=offset+b["offset"],replace_length=b["replace_length"]) for b in wrap["breaks"])
+        if max_lines is not None and len(widths)>max_lines:
+            return None
+        offset+=len(raw)
+    return dict(breaks=breaks,widths=widths) if breaks else None
+
+
+def title_layout(text, max_lines, max_columns):
+    lines = text.splitlines()
+    width = max(map(len,lines),default=0)
+    overflow = [i for i,line in enumerate(lines,1)
+                if max_columns is not None and len(line)>max_columns]
+    result = dict(lines=len(lines),columns=width,wide_lines=overflow,
+                  fits=not overflow and (max_lines is None or len(lines)<=max_lines))
+    if len(lines)==1 and overflow and (max_lines is None or max_lines>=2):
+        result["suggested_break"] = title_break(lines[0],max_columns)
+        if result["suggested_break"] is None and (max_lines is None or max_lines>=3):
+            wrap=title_wrap(lines[0],max_columns,max_lines)
+            if wrap is not None:
+                result["suggested_wrap"]=wrap
+    elif len(lines)>1 and overflow and (max_lines is None or len(lines)<max_lines):
+        wrap=wrap_existing_lines(text,max_columns,max_lines)
+        if wrap is not None:
+            result["suggested_wrap"]=wrap
+    return result
+
+
+def minimum_title_columns(text,max_lines):
+    """Smallest width reachable by wrapping only, without merging existing lines."""
+    lines=text.splitlines()
+    if max_lines is not None and len(lines)>max_lines:
+        return None
+    lo,hi=0,max(map(len,lines),default=0)
+    while lo<hi:
+        mid=(lo+hi)//2
+        layout=title_layout(text,max_lines,mid)
+        if layout["fits"] or layout.get("suggested_break") or layout.get("suggested_wrap"):
+            hi=mid
+        else:
+            lo=mid+1
+    return lo
+
+
+def break_preview(text, layout, duration, cps):
+    suggestion = layout.get("suggested_break")
+    if suggestion is None:
+        wrap=layout.get("suggested_wrap")
+        if wrap is None:
+            return None
+        for cut in reversed(wrap["breaks"]):
+            i=cut["offset"]
+            text=text[:i]+"\n"+text[i+cut["replace_length"]:]
+        return title_fit(text,duration,cps)
+    i = suggestion["offset"]
+    return title_fit(text[:i]+"\n"+text[i+suggestion.get("replace_length",1):],duration,cps)
+
+
+def title_fit(text, duration, cps):
+    characters = sum(map(len,text.splitlines()))
+    required = (characters*1000+cps-1)//cps
+    return dict(characters=characters,minimum_ms=required,extra_ms=max(0,required-duration),
+                fits=required<=duration)
+
+
+def title_budget(duration_ms, cps):
+    """Whole characters at the nominal duration, independent of grid rounding."""
+    return duration_ms*cps//1000
+
+
+def quota_cause(slots, gap, target, fps=None, whole_frames=False):
+    """First constraint in a fixed, cumulative sequence that breaks the quota."""
+    if pack_titles(slots,0)["count"] < target:
+        return "insufficient_space"
+    if pack_titles(slots,gap)["count"] < target:
+        return "gap"
+    if fps is not None and pack_titles(slots,gap,fps)["count"] < target:
+        return "frame_alignment"
+    if whole_frames and pack_titles(slots,gap,fps,whole_frames=True)["count"] < target:
+        return "frame_rounding"
+    return None
+
+
+def readable_option(build, plan, gap, target, fps=None, whole_frames=False):
+    layout = plan["title_layout"]
+    if not layout["fits"] and not plan.get("break_preview"):
+        return None
+    fit = plan["title_fit"] if layout["fits"] else plan["break_preview"]
+    minimum = max(fit["minimum_ms"],plan["word_budget"].get("minimum_ms",0))
+    result = readable_plan(build,minimum,gap,target,fps,whole_frames)
+    if result and not layout["fits"]:
+        if layout.get("suggested_wrap"):
+            result["wrap_breaks"]=layout["suggested_wrap"]["breaks"]
+            result["wrap_widths"]=layout["suggested_wrap"]["widths"]
+        else:
+            result["break_offset"] = layout["suggested_break"]["offset"]
+            result["break_widths"] = layout["suggested_break"]["widths"]
+            if "replace_length" in layout["suggested_break"]:
+                result["break_replace_length"] = layout["suggested_break"]["replace_length"]
+    return result
+
+
+def readable_plan(build, minimum, requested_gap, target, fps=None, whole_frames=False):
+    """Try the shortest readable title, then preserve as much gap as possible."""
+    duration = max(1, minimum)
+    slots = build(duration)
+    gap = feasible_gap(slots,requested_gap,target,fps,whole_frames)
+    if gap is None:
+        return None
+    plan = pack_titles(slots,gap,fps,whole_frames=whole_frames)
+    return dict(duration_ms=duration,gap_ms=gap,count=plan["count"])
+
+
+def feasible_length(build, requested, gap, target, fps=None, whole_frames=False):
+    """Find the longest positive integer duration meeting a fixed title quota."""
+    low, high = 0, requested + 1
+    while high-low > 1:
+        mid = (low+high)//2
+        if pack_titles(build(mid),gap,fps,whole_frames=whole_frames)["count"] >= target:
+            low = mid
+        else:
+            high = mid
+    return low or None
+
+
+def feasible_gap(slots, requested, target, fps=None, whole_frames=False):
+    """Largest integer separation within the request that meets the target."""
+    low, high = -1, requested + 1
+    while high-low > 1:
+        mid = (low+high)//2
+        if pack_titles(slots,mid,fps,whole_frames=whole_frames)["count"] >= target:
+            low = mid
+        else:
+            high = mid
+    return None if low < 0 else low
+
+
+def pack_titles(slots, gap, fps=None, *, whole_frames=False):
+    """Earliest finish maximizes count for equal-length titles."""
+    if gap < 0:
+        raise ValueError("Negative title separation")
+    stride = slots["duration_ms"] + gap
+    if fps is not None:
+        rate = frame_rate(str(fps))
+        n, tick = rate.numerator, 1000*rate.denominator
+        spans = [[-(-a*n//tick), b*n//tick] for a,b in slots["starts_ms"]]
+        step = -(-stride*n//tick)
+        if whole_frames:
+            duration = slots["duration_ms"]
+            length = -(-duration*n//tick)
+            spans = [[-(-a*n//tick), (b+duration)*n//tick-length] for a,b in slots["starts_ms"]]
+            step = length + -(-gap*n//tick)
+        packed = pack_titles(dict(starts_ms=spans,duration_ms=step),0)
+        return dict(fps=str(rate),count=packed["count"],stride_frames=packed["stride_ms"],
+                    runs=[dict(start_frame=r["start_ms"],count=r["count"]) for r in packed["runs"]])
+    cursor = count = 0
+    runs = []
+    for a,b in slots["starts_ms"]:
+        start = max(a,cursor)
+        if start <= b:
+            n = (b-start)//stride + 1
+            runs.append(dict(start_ms=start,count=n))
+            count += n
+            cursor = start + n*stride
+    return dict(count=count,stride_ms=stride,runs=runs)
+
+
+def require_slack(slots, slack):
+    """Keep starts that tolerate a displacement of up to slack ms either way."""
+    if slack < 0:
+        raise ValueError("Negative start slack")
+    spans = [[a+slack,b-slack] for a,b in slots["starts_ms"] if b-a >= 2*slack]
+    result = dict(slots, starts_ms=spans, choices=sum(b-a+1 for a,b in spans))
+    if not spans and slots["starts_ms"]:
+        result["empty_reason"] = "insufficient_slack"
+    return result
+
+
+def exclude_output(slots, blocked):
+    """Subtract starts whose half-open title overlaps a reserved output span."""
+    length = slots["duration_ms"]
+    merged = []
+    for start, end in sorted(blocked):
+        if start < 0 or end <= start:
+            raise ValueError("Invalid reserved range")
+        first, last = start-length+1, end-1
+        if merged and first <= merged[-1][1]+1:
+            merged[-1][1] = max(last, merged[-1][1])
+        else:
+            merged.append([first,last])
+    out, removed = [], []
+    j = 0
+    for lo, hi in slots["starts_ms"]:
+        while j < len(merged) and merged[j][0] <= hi:
+            a,b = merged[j]
+            if b >= lo:
+                removed.append([max(a,lo),min(b,hi)])
+            if a > lo:
+                out.append([lo,a-1])
+            lo = max(lo,b+1)
+            if b >= hi:
+                break
+            j += 1
+        if lo <= hi:
+            out.append([lo,hi])
+    result = dict(slots, starts_ms=out, choices=sum(b-a+1 for a,b in out))
+    result["reservation_impact"] = dict(starts_ms=removed, choices=sum(b-a+1 for a,b in removed))
+    if slots["starts_ms"] and not out:
+        result["empty_reason"] = "reserved"
+    return result
+
+
+def within_source(slots, keep, start, end):
+    """Constrain the entire insertion to the retained part of [start,end)."""
+    if end <= start:
+        raise ValueError("Source window must have positive duration")
+    def prefix(t):
+        return sum(max(0,min(t,b)-a) for a,b in intervals(keep))
+    lo, hi = prefix(start), prefix(end)-slots["duration_ms"]
+    spans = [[max(a,lo),min(b,hi)] for a,b in slots["starts_ms"]
+             if max(a,lo) <= min(b,hi)]
+    result = dict(slots, starts_ms=spans, choices=sum(b-a+1 for a,b in spans))
+    retained = hi + slots["duration_ms"] - lo
+    result["window_retained_ms"] = retained
+    if not spans:
+        result["empty_reason"] = ("source_removed" if not retained else
+                                  "source_short" if hi < lo else
+                                  "source_conflict" if slots["starts_ms"] else "no_space")
+    return result
+
+
+def trace_choice(choice, keep, length, requested=None, anchor=None):
+    choice["source_spans"] = insertion_source(keep, choice["start_ms"], length)
+    if requested is not None:
+        choice.update(requested_source_ms=requested, anchor_source_ms=anchor,
+                      source_adjustment_ms=anchor-requested)
+        choice["source_displacement"] = source_displacement(choice)
+
+
+def source_displacement(choice):
+    """Measure the final title start against the original source request."""
+    spans = choice["source_spans"]
+    if not spans:
+        return None
+    actual = spans[0]["source_ms"][0]
+    delta = actual - choice["requested_source_ms"]
+    return dict(start_ms=actual, shift_ms=delta,
+                cut_delta_ms=delta-choice["source_adjustment_ms"]-choice["shift_ms"])
+
+
+def output_time(keep, source):
+    """Project a point only if it belongs to a retained half-open span."""
+    offset = 0
+    for start, end in intervals(keep):
+        if start <= source < end:
+            return offset + source - start
+        offset += end - start
+    raise ValueError("Source time is outside retained footage")
+
+
+def insertion_source(keep, start, length):
+    """Split a title at output seams, mapping half-open spans back to source."""
+    if start is None:
+        return []
+    spans = []
+    offset = 0
+    for index, (a, b) in enumerate(intervals(keep), 1):
+        end = offset + b - a
+        lo, hi = max(start, offset), min(start + length, end)
+        if lo < hi:
+            spans.append(dict(segment=index, output_ms=[lo, hi],
+                              source_ms=[a + lo - offset, a + hi - offset]))
+        if end >= start + length:
+            break
+        offset = end
+    return spans
+
+
+def frame_rate(value):
+    from fractions import Fraction
+    if not re.fullmatch(r"[1-9][0-9]{0,7}(?:/[1-9][0-9]{0,7})?", value):
+        raise ValueError("Use integer or rational fps")
+    rate = Fraction(value)
+    if not 1 <= rate <= 1000:
+        raise ValueError("Frame rate outside 1–1000")
+    return rate
+
+
+def unavailable_reason(slots, preferred, direction):
+    if not slots["starts_ms"]:
+        return slots.get("empty_reason", "no_space")
+    for lo, hi in slots["starts_ms"]:
+        if ((direction != "before" or lo <= preferred)
+                and (direction != "after" or hi >= preferred)):
+            return "frame_grid"
+    return "direction"
+
+
+def nearest_frame(slots, preferred, direction, max_shift, fps):
+    # Scale milliseconds by the rate numerator so no floating error can
+    # move a frame over an interval boundary, even on a long timeline.
+    scale, tick = fps.numerator, 1000 * fps.denominator
+    target = preferred * scale
+    best = None
+    for lo, hi in slots["starts_ms"]:
+        first, last = -(-lo * scale // tick), hi * scale // tick
+        if direction == "before":
+            last = min(last, target // tick)
+        if direction == "after":
+            first = max(first, -(-target // tick))
+        if first <= last:
+            for i in (target // tick, target // tick + 1):
+                frame = max(first, min(i, last))
+                candidate = (abs(frame*tick-target), frame)
+                if best is None or candidate < best:
+                    best = candidate
+    result = dict(requested_ms=preferred, start_ms=None, shift_ms=None,
+                  frame=None, fps=str(fps))
+    if best is None:
+        result["reason"] = unavailable_reason(slots, preferred, direction)
+    else:
+        distance, frame = best
+        start = (frame*tick + scale//2) // scale
+        if max_shift is not None and distance > max_shift*scale:
+            result.update(reason="shift_limit", rejected_start_ms=start)
+        else:
+            result.update(start_ms=start, shift_ms=start-preferred, frame=frame)
+    return result
+
+
+def nearest_start(slots, preferred, direction="either", max_shift=None, fps=None):
+    """Project a requested time onto legal intervals, breaking ties earlier."""
+    if direction not in ("either", "before", "after"):
+        raise ValueError("Invalid insertion direction")
+    if fps is not None:
+        if max_shift is not None and max_shift < 0:
+            raise ValueError("Negative shift limit")
+        return nearest_frame(slots, preferred, direction, max_shift, frame_rate(str(fps)))
+    candidates = (max(a, min(b, preferred)) for a, b in slots["starts_ms"]
+                  if (direction != "before" or a <= preferred)
+                  and (direction != "after" or b >= preferred))
+    best = min(candidates, key=lambda t: (abs(t-preferred), t), default=None)
+    if max_shift is not None:
+        if max_shift < 0:
+            raise ValueError("Negative shift limit")
+        if best is not None and abs(best-preferred) > max_shift:
+            return dict(requested_ms=preferred, start_ms=None, shift_ms=None,
+                        rejected_start_ms=best, reason="shift_limit")
+    if best is None:
+        return dict(requested_ms=preferred, start_ms=None, shift_ms=None,
+                    reason=unavailable_reason(slots, preferred, direction))
+    return dict(requested_ms=preferred, start_ms=best, shift_ms=best-preferred)
+
+
+def ranked_windows(slots, preferred, count, direction="either", max_shift=None, fps=None):
+    """Return one suggestion per distinct interval, ranked by exact distance."""
+    from heapq import nsmallest
+    rate = frame_rate(str(fps)) if fps is not None else None
+    def candidates():
+        for span in slots["starts_ms"]:
+            row = nearest_start({"starts_ms":[span]}, preferred, direction, max_shift, rate)
+            if row["start_ms"] is not None:
+                lo, hi = span
+                if direction == "after":
+                    lo = max(lo, preferred)
+                if direction == "before":
+                    hi = min(hi, preferred)
+                if max_shift is not None:
+                    lo, hi = max(lo, preferred-max_shift), min(hi, preferred+max_shift)
+                if rate is None:
+                    movement = dict(unit="ms", earlier=row["start_ms"]-lo, later=hi-row["start_ms"])
+                else:
+                    tick = 1000*rate.denominator
+                    first = -(-lo*rate.numerator//tick)
+                    last = hi*rate.numerator//tick
+                    movement = dict(unit="frames", earlier=row["frame"]-first, later=last-row["frame"])
+                yield dict(row, window_ms=span, movement=movement)
+    def rank(row):
+        if rate is None:
+            return abs(row["shift_ms"]), row["start_ms"]
+        frame = row["frame"]
+        return abs(frame*1000*rate.denominator-preferred*rate.numerator), frame
+    return nsmallest(count, candidates(), key=rank)
+
+
+def limit_crossings(slots, cuts, limit):
+    """Subtract starts that strictly contain at least limit+1 seams."""
+    points = sorted(set(cuts))
+    length = slots["duration_ms"]
+    # A start t is invalid if t < first and last < t + length.
+    blocked = [(points[i+limit]-length+1, first-1)
+               for i, first in enumerate(points[:max(0, len(points)-limit)])
+               if points[i+limit]-length+1 < first]
+    allowed = []
+    j = 0
+    for lo, hi in slots["starts_ms"]:
+        while j < len(blocked) and blocked[j][0] <= hi:
+            a, b = blocked[j]
+            if a > lo:
+                allowed.append([lo, a-1])
+            lo = max(lo, b+1)
+            if b >= hi:
+                break
+            j += 1
+        if lo <= hi:
+            allowed.append([lo, hi])
+    return dict(slots, starts_ms=allowed, choices=sum(b-a+1 for a,b in allowed))
+
+
+def longest_insert(duration, build):
+    """Binary search monotone feasibility without enumerating milliseconds."""
+    lo, hi = 0, duration
+    start = None
+    while lo < hi:
+        mid = (lo+hi+1)//2
+        slots = build(mid)
+        if slots["starts_ms"]:
+            lo, start = mid, slots["starts_ms"][0][0]
+        else:
+            hi = mid-1
+    return dict(duration_ms=lo, start_ms=start)
+
+
+def insert_slots(parts, duration, length, *, padding=0, cuts=(), cut_padding=None):
     """All legal integer start times, compressed to inclusive intervals."""
     if length <= 0:
         raise ValueError("Insert duration must be positive")
@@ -1080,17 +1641,25 @@ def insert_slots(parts, duration, length, *, padding=0, cuts=()):
     count = 0
     if padding < 0:
         raise ValueError("Padding must be nonnegative")
-    boundaries = iter(sorted(set(cuts)))
+    if cut_padding is not None and cut_padding < 0:
+        raise ValueError("Negative cut buffer")
+    seam_points = sorted(set(cuts))
+    boundaries = iter(seam_points)
     cut = next(boundaries, duration)
     for a, b in output_gaps(parts, duration):
         if a >= duration:
             break
         b = min(b, duration)
+        gap_start = a
         while cut <= a:
             cut = next(boundaries, duration)
         while a < b:
             stop = min(b, cut)
             first, last = a + padding, stop - length - padding
+            if cut_padding is not None:
+                index = bisect_right(seam_points, a)
+                first = max(gap_start + padding, seam_points[index-1] + cut_padding if index else 0)
+                last = min(b - padding, cut - cut_padding if cut < duration else b) - length
             if first <= last:
                 slots.append([first, last])
                 count += last - first + 1
@@ -1124,6 +1693,9 @@ def main(argv=None):
                         help="Limit retained ranges and suggestions to known source duration")
     parser.add_argument("--check-plan-loss", action="store_true",
                         help="Compare cue durations and fail on any loss in the proposed plan")
+    parser.add_argument("--require-readable",action="store_true",help="Require a readable title and at least one packed start")
+    parser.add_argument("--title-wpm",type=int,help="Optional whole-word reading speed ceiling for --title-text")
+    parser.add_argument("--title-text",help="Preview title length at --max-cps without including text in the report")
     parser.add_argument("--max-cps", type=int, help="Fail on output above N characters/second")
     parser.add_argument("--max-lines", type=nonnegative, metavar="N",
                         help="Fail above N (lines)")
@@ -1191,13 +1763,87 @@ def main(argv=None):
     parser.add_argument("--insert-ms", type=nonnegative, help="Find caption-free start ranges for a positive duration")
     parser.add_argument("--insert-pad-ms", type=nonnegative, help="Clearance on each side of the insert")
     parser.add_argument("--stay-in-shot", action="store_true", help="Keep inserts within one retained range")
+    parser.add_argument("--near-ms", type=nonnegative, help="Select the closest legal title start")
+    parser.add_argument("--direction", choices=["before", "after", "either"],
+                        help="Restrict the title start relative to --near-ms")
+    parser.add_argument("--max-insert-shift-ms", type=nonnegative, help="Maximum distance from --near-ms")
+    parser.add_argument("--insert-fps", type=frame_rate, help="Align title starts to frames, e.g. 30000/1001")
+    parser.add_argument("--max-crossings", type=nonnegative, help="Limit seams strictly inside an insert")
+    parser.add_argument("--cut-buffer-ms", type=nonnegative, help="Separate shot-edge clearance")
+    parser.add_argument("--top-windows", type=int, help="Rank 1–50 distinct insertion windows")
+    parser.add_argument("--near-source-ms", type=nonnegative, help="Request a retained source time")
+    parser.add_argument("--snap-source", choices=["before","after","nearest"],
+                        help="Project removed source points onto retained footage")
+    parser.add_argument("--snap-limit-ms", type=nonnegative, help="Maximum relocation in the source timeline")
+    parser.add_argument("--source-window", nargs=2, type=nonnegative, metavar=("START","END"),
+                        help="Keep entire insert in this half-open source interval, in ms")
+    parser.add_argument("--longest-insert", action="store_true",
+                        help="Report longest feasible interval before nearest-time preferences")
+    parser.add_argument("--require-insert", action="store_true", help="Fail if insertion is infeasible")
+    parser.add_argument("--reserve-ms", nargs=2, type=nonnegative, action="append",
+                        help="Keep titles out of a half-open output range, repeatable")
+    parser.add_argument("--start-slack-ms", type=nonnegative, help="Require room to move each start in either direction")
+    parser.add_argument("--pack-gap-ms", type=nonnegative, help="Pack equal titles with this minimum gap")
+    parser.add_argument("--require-titles", type=int, help="Minimum number of titles in the packing plan")
+    parser.add_argument("--pack-page", nargs=2, type=int, metavar=("OFFSET","LIMIT"),
+                        help="Expand up to 1000 title starts from a zero-based offset")
+    parser.add_argument("--whole-frames", action="store_true", help="Fit rounded title duration and gap inside frame packing constraints")
+    parser.add_argument("--pack-ends",action="store_true",help="Add exclusive end positions to a title page")
     args = parser.parse_args(argv)
+    if args.whole_frames and (not args.insert_fps or args.pack_gap_ms is None):
+        parser.error("--whole-frames requires --insert-fps and --pack-gap-ms")
+    if args.pack_ends and not args.pack_page:
+        parser.error("--pack-ends requires --pack-page")
+    if args.pack_page and args.pack_gap_ms is None:
+        parser.error("--pack-page requires --pack-gap-ms")
+    if args.require_titles is not None and (args.require_titles < 1 or args.pack_gap_ms is None):
+        parser.error("--require-titles needs a positive count and --pack-gap-ms")
+    if args.pack_gap_ms is not None and args.insert_ms is None:
+        parser.error("--pack-gap-ms requires --insert-ms")
+    if args.start_slack_ms is not None and args.insert_ms is None:
+        parser.error("--start-slack-ms requires --insert-ms")
+    if args.reserve_ms and args.insert_ms is None:
+        parser.error("--reserve-ms requires --insert-ms")
+    if args.require_insert and args.insert_ms is None:
+        parser.error("--require-insert requires --insert-ms")
+    if args.longest_insert and args.insert_ms is None:
+        parser.error("--longest-insert requires --insert-ms")
+    if args.source_window and args.insert_ms is None:
+        parser.error("--source-window requires --insert-ms")
+    if args.snap_limit_ms is not None and not args.snap_source:
+        parser.error("--snap-limit-ms requires --snap-source")
+    if args.snap_source and args.near_source_ms is None:
+        parser.error("--snap-source requires --near-source-ms")
+    if args.near_source_ms is not None:
+        if args.near_ms is not None:
+            parser.error("Choose one of --near-ms and --near-source-ms")
+        args.near_ms = args.near_source_ms
+    if args.top_windows is not None and (args.near_ms is None or not 1 <= args.top_windows <= 50):
+        parser.error("--top-windows requires --near-ms and a count from 1 to 50")
+    if args.cut_buffer_ms is not None and not args.stay_in_shot:
+        parser.error("--cut-buffer-ms requires --stay-in-shot")
+    if args.max_crossings is not None and (args.insert_ms is None or args.stay_in_shot):
+        parser.error("--max-crossings requires --insert-ms and excludes --stay-in-shot")
+    if args.insert_fps and args.near_ms is None and args.pack_gap_ms is None:
+        parser.error("--insert-fps requires --near-ms or --pack-gap-ms")
+    if args.max_insert_shift_ms is not None and args.near_ms is None:
+        parser.error("--max-insert-shift-ms requires --near-ms")
+    if args.direction and args.near_ms is None:
+        parser.error("--direction requires --near-ms")
+    if args.near_ms is not None and args.insert_ms is None:
+        parser.error("--near-ms requires --insert-ms")
     if (args.insert_pad_ms is not None or args.stay_in_shot) and args.insert_ms is None:
         parser.error("Insert options require --insert-ms")
     apply_profile(parser, args)
     limits = parse_limits(parser, args)
     baseline = load_baseline(parser, args, limits)
     checks = Audit(args.audit, args.explain, args.positions) if args.audit else None
+    if args.title_wpm is not None and (args.title_wpm<=0 or args.title_text is None):
+        parser.error("--title-wpm requires positive words per minute and --title-text")
+    if args.require_readable and not (args.title_text or "").strip():
+        parser.error("--require-readable requires nonblank --title-text")
+    if args.title_text is not None and (not args.max_cps or args.pack_gap_ms is None):
+        parser.error("--title-text needs --max-cps and --pack-gap-ms")
     if args.max_cps is not None and args.max_cps < 1:
         parser.error("--max-cps must be positive")
     try:
@@ -1304,9 +1950,119 @@ def main(argv=None):
         if args.summary:
             review = summarize(review, status)
         if args.insert_ms is not None:
-            cuts = [item["output_ms"] for item in seams([], keep)] if args.stay_in_shot else []
-            review["insert_slots"] = insert_slots(parts, review["duration_ms"], args.insert_ms,
-                                                  padding=args.insert_pad_ms or 0, cuts=cuts)
+            cuts = ([item["output_ms"] for item in seams([], keep)]
+                    if args.stay_in_shot or args.max_crossings is not None else [])
+            def build_slots(length):
+                slots = insert_slots(parts, review["duration_ms"], length,
+                                     padding=args.insert_pad_ms or 0, cuts=cuts if args.stay_in_shot else (),
+                                     cut_padding=args.cut_buffer_ms)
+                if args.max_crossings is not None:
+                    slots = limit_crossings(slots, cuts, args.max_crossings)
+                if args.source_window:
+                    slots = within_source(slots, keep, *args.source_window)
+                if args.reserve_ms:
+                    slots = exclude_output(slots, args.reserve_ms)
+                if args.start_slack_ms:
+                    slots = require_slack(slots,args.start_slack_ms)
+                return slots
+
+            review["insert_slots"] = build_slots(args.insert_ms)
+            if args.pack_gap_ms is not None:
+                review["insert_slots"]["packing"] = pack_titles(review["insert_slots"],args.pack_gap_ms,args.insert_fps,whole_frames=args.whole_frames)
+                plan = review["insert_slots"]["packing"]
+                if args.max_cps is not None:
+                    if args.title_text is not None:
+                        plan["reading_by_line"] = line_reading(args.title_text,args.max_cps)
+                        plan["word_budget"] = readable_words(args.title_text,args.insert_ms,args.max_cps,args.title_wpm)
+                        plan["reading_cutoff"] = reading_cutoff(plan["reading_by_line"],args.insert_ms,args.max_cps)
+                        plan["title_layout"] = title_layout(args.title_text,args.max_lines,args.max_columns)
+                        if args.max_columns is not None and not plan["title_layout"]["fits"]:
+                            plan["minimum_title_columns"] = minimum_title_columns(args.title_text,args.max_lines)
+                        plan["title_fit"] = title_fit(args.title_text,args.insert_ms,args.max_cps)
+                        if (plan["title_layout"].get("suggested_break") or plan["title_layout"].get("suggested_wrap")):
+                            plan["break_preview"] = break_preview(args.title_text,plan["title_layout"],
+                                                                  args.insert_ms,args.max_cps)
+                    plan["max_title_chars"] = title_budget(args.insert_ms,args.max_cps)
+                if args.whole_frames:
+                    slots = review["insert_slots"]
+                    exact = pack_titles(slots,args.pack_gap_ms)["count"]
+                    aligned = pack_titles(slots,args.pack_gap_ms,args.insert_fps)["count"]
+                    plan["capacity"] = dict(millisecond=exact, aligned=aligned,
+                        alignment_loss=exact-aligned, rounded_tail_and_gap_loss=aligned-plan["count"])
+                if args.pack_page:
+                    plan["page"] = packed_entries(plan,*args.pack_page, duration_ms=args.insert_ms if args.pack_ends else None)
+            if args.longest_insert:
+                review["insert_slots"]["longest"] = longest_insert(review["duration_ms"], build_slots)
+            if args.near_source_ms is not None:
+                source_point = (snap_source(keep, args.near_source_ms, args.snap_source, args.snap_limit_ms)
+                                if args.snap_source else args.near_source_ms)
+                args.near_ms = output_time(keep, source_point)
+            if args.near_ms is not None:
+                review["insert_slots"]["nearest"] = nearest_start(
+                    review["insert_slots"], args.near_ms, args.direction or "either", args.max_insert_shift_ms, args.insert_fps)
+                choice = review["insert_slots"]["nearest"]
+                anchor = source_point if args.near_source_ms is not None else None
+                trace_choice(choice, keep, args.insert_ms, args.near_source_ms, anchor)
+                if args.top_windows:
+                    slots = review["insert_slots"]
+                    slots["ranked"] = ranked_windows(slots, args.near_ms, args.top_windows,
+                                                     args.direction or "either", args.max_insert_shift_ms,
+                                                     args.insert_fps)
+                    for option in slots["ranked"]:
+                        trace_choice(option, keep, args.insert_ms, args.near_source_ms, anchor)
+            if args.require_insert or args.require_titles is not None or args.require_readable:
+                slots = review["insert_slots"]
+                ok = (slots["nearest"]["start_ms"] is not None if "nearest" in slots
+                      else bool(slots.get("packing",{}).get("count",slots["choices"])))
+                if args.require_titles is not None:
+                    plan = slots["packing"]
+                    plan["required"] = args.require_titles
+                    plan["shortfall"] = max(0,args.require_titles-plan["count"])
+                    if "title_fit" in plan and (plan["shortfall"] or not plan["title_fit"]["fits"]
+                                                 or not plan["word_budget"].get("fits",True)
+                                                 or not plan["title_layout"]["fits"]):
+                        plan["readable_alternative"] = readable_option(build_slots,plan,
+                            args.pack_gap_ms,args.require_titles,args.insert_fps,args.whole_frames)
+                    if plan["shortfall"]:
+                        plan["first_constraint"] = quota_cause(slots,args.pack_gap_ms,
+                            args.require_titles,args.insert_fps,args.whole_frames)
+                        plan["suggested_gap_ms"] = feasible_gap(slots,args.pack_gap_ms,
+                            args.require_titles,args.insert_fps,args.whole_frames)
+                        if args.longest_insert:
+                            plan["suggested_duration_ms"] = feasible_length(build_slots,args.insert_ms,
+                                args.pack_gap_ms,args.require_titles,args.insert_fps,args.whole_frames)
+                        if args.pack_page:
+                            plan["alternatives"] = {}
+                            for key in ("gap","duration"):
+                                value = plan.get("suggested_"+key+"_ms")
+                                if value is None:
+                                    continue
+                                duration = value if key=="duration" else args.insert_ms
+                                gap = value if key=="gap" else args.pack_gap_ms
+                                proposal = pack_titles(build_slots(duration),gap,args.insert_fps,
+                                                       whole_frames=args.whole_frames)
+                                plan["alternatives"][key] = dict(count=proposal["count"],
+                                    duration_ms=duration,gap_ms=gap,
+                                    page=packed_entries(proposal,*args.pack_page,
+                                                        duration_ms=duration if args.pack_ends else None))
+                        if args.max_cps and plan.get("suggested_duration_ms"):
+                            plan["shortened_max_chars"] = title_budget(plan["suggested_duration_ms"],args.max_cps)
+                            if args.title_text is not None:
+                                plan["shortened_word_budget"] = readable_words(args.title_text,
+                                    plan["suggested_duration_ms"],args.max_cps,args.title_wpm)
+                                plan["shortened_title_fit"] = title_fit(args.title_text,
+                                    plan["suggested_duration_ms"],args.max_cps)
+                    ok = not plan["shortfall"] and (not args.require_insert or ok)
+                if args.require_readable:
+                    packed = slots["packing"]
+                    packed["readable_passed"] = bool(packed["count"] and packed["title_fit"]["fits"] and packed["title_layout"]["fits"]
+                                                     and packed["word_budget"].get("fits",True))
+                    ok = packed["readable_passed"] and (ok or not (args.require_insert or args.require_titles))
+                slots["passed"] = ok
+                if not ok:
+                    status = 1
+                    if args.summary:
+                        review["exit_code"] = status
         if args.metric:
             review["metrics"] = measurements
         if checks:
